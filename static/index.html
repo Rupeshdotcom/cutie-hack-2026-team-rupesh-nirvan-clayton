@@ -126,6 +126,11 @@ h1 { font-family:var(--font); font-size:clamp(34px,3.8vw,54px); line-height:1.08
 .fictional { margin:0; padding:12px 0; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }
 .fictional strong { color:var(--ink); }
 .preview-note { padding:12px 16px; margin:0 0 16px; border-left:3px solid var(--blue); background:#ddeaff; font-size:14px; }
+.preview-note.error { border-left-color:#a02d31; background:#fff1da; overflow-wrap:anywhere; }
+.preview-note.error p { margin:0; }
+.error-actions { display:flex; flex-wrap:wrap; gap:9px; margin-top:12px; }
+.error-actions .secondary { background:#e4ebf2; color:var(--ink); }
+.error-actions .secondary:hover:not(:disabled) { background:#d3e0f3; }
 .casebar { display:flex; align-items:center; gap:24px; border-top:1px solid var(--ink); padding:24px 0 28px; }
 .casebar label { font-weight:600; white-space:nowrap; }
 .case-controls { display:flex; gap:10px; width:min(100%,650px); }
@@ -182,7 +187,9 @@ footer { padding:24px 0 32px; color:var(--muted); font-size:13px; display:flex; 
 </header>
 <div class="page">
 <section class="intro"><h1>Review your insurance denial</h1><p>Compare the documents and prepare a response draft.</p></section>
-<div class="casebar"><label for="case-picker">Choose a case</label><div class="case-controls"><select id="case-picker" aria-label="Case"></select><button id="load-btn">Load case</button></div></div>
+<div class="casebar"><label for="case-picker">Choose a case</label><div class="case-controls"><select id="case-picker" aria-label="Case"></select><button id="load-btn">Load case</button><button id="sample-btn">View offline sample</button></div></div>
+<p id="sample-note" class="preview-note hidden" role="status">Sample mode: this is an offline example produced with a scripted stand-in model. It is not a live Gemini result. Load a case and run a review for a live result.</p>
+<div id="error-box" class="preview-note error hidden" role="alert"><p id="error-text"></p><div class="error-actions"><button id="retry-btn" class="hidden">Retry review</button><button id="error-sample-btn" class="secondary">View offline sample instead</button></div></div>
 <main class="workspace" id="workspace">
 <aside class="sources" aria-label="Case evidence">
 <h2>Case documents</h2><p id="changed" class="changed hidden" role="status"></p>
@@ -203,17 +210,35 @@ footer { padding:24px 0 32px; color:var(--muted); font-size:13px; display:flex; 
 </div>
 <script>
 // ---- Talking to the Python server (keys stay there) ----
+let requestError = null;  // last request-level error (HTTP error or timeout), shown in the error box
+let retryAction = null;   // "review", "draft" or "limited"; set by render() for the Retry button
+
+function showError(message, retry) {
+  document.getElementById("error-text").textContent = message;
+  const retryBtn = document.getElementById("retry-btn");
+  retryBtn.classList.toggle("hidden", !retry);
+  if (retry) { retryBtn.textContent = retry; retryBtn.disabled = false; }
+  document.getElementById("error-box").classList.remove("hidden");
+}
+
+function hideError() {
+  document.getElementById("error-box").classList.add("hidden");
+}
+
 async function call(path, body) {
+  // A new action clears the old request error; the follow-up /api/state refresh keeps it on screen.
+  if (path !== "/api/state") requestError = null;
   const control = new AbortController();
   const timer = setTimeout(() => control.abort(), 30000);
   try {
     const res = await fetch(path, body === undefined ? { signal: control.signal } :
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: control.signal });
     const data = await res.json();
-    if (!res.ok) { alert(data.error || "Request failed."); return null; }
+    if (!res.ok) { requestError = data.error || "Request failed."; showError(requestError); return null; }
     return data;
   } catch (err) {
-    alert("Request failed.");
+    requestError = "Request failed.";
+    showError(requestError);
     return null;
   } finally {
     clearTimeout(timer);
@@ -230,6 +255,8 @@ function el(tag, text, cls) {
 
 function render(s) {
   if (!s || !s.loaded) return;
+  const isSample = s.sample === true;
+  document.getElementById("sample-note").classList.toggle("hidden", !isSample);
   const changed = document.getElementById("changed");
   changed.textContent = s.message;
   changed.classList.toggle("hidden", s.message !== "Evidence changed. Run review again.");
@@ -240,7 +267,7 @@ function render(s) {
     const label = el("label", d.title);
     label.htmlFor = `document-${d.id}`;
     docs.append(label);
-    const box = el("textarea"); box.id = `document-${d.id}`; box.rows = 4; box.value = d.text; box.readOnly = !d.editable;
+    const box = el("textarea"); box.id = `document-${d.id}`; box.rows = 4; box.value = d.text; box.readOnly = isSample || !d.editable;
     box.addEventListener("change", async () => render(await call("/api/edit", { doc_id: d.id, text: box.value })));
     docs.append(box);
   }
@@ -258,7 +285,24 @@ function render(s) {
   const action = s.outcome ? ` Next step: ${actionLabels[s.outcome.outcome] || readable(s.outcome.outcome)}. ${s.outcome.reason}` : "";
   const message = s.message || stateLabels[s.state] || readable(s.state);
   document.getElementById("status").textContent = `Revision ${s.revision}. ${message}${action}`;
-  document.getElementById("review-btn").disabled = false;
+  document.getElementById("review-btn").disabled = isSample;
+
+  // Error box: a failed review or draft offers a retry; a request-level error offers only the sample.
+  retryAction = null;
+  if (isSample) {
+    requestError = null;
+    hideError();
+  } else if (s.state === "review_failed") {
+    retryAction = "review";
+    showError(message, "Retry review");
+  } else if (s.state === "draft_failed") {
+    retryAction = s.can_generate_draft ? "draft" : s.can_request_limited_draft ? "limited" : null;
+    showError(message, retryAction ? "Retry draft" : null);
+  } else if (requestError) {
+    showError(requestError);
+  } else {
+    hideError();
+  }
 
   const reason = s.review && s.review.denial_reason;
   document.getElementById("denial-reason").textContent = reason && reason.summary ? `Denial reason: ${reason.summary}` : "";
@@ -297,11 +341,11 @@ function render(s) {
     qbox.append(el("p", "No open question.", "note"));
   }
 
-  document.getElementById("draft-btn").disabled = !s.can_generate_draft;
+  document.getElementById("draft-btn").disabled = isSample || !s.can_generate_draft;
   const limited = document.getElementById("limited-btn");
   limited.classList.toggle("hidden", !s.can_request_limited_draft);
-  limited.disabled = false;
-  document.getElementById("copy-btn").disabled = !s.can_copy;
+  limited.disabled = isSample;
+  document.getElementById("copy-btn").disabled = isSample || !s.can_copy;
   document.getElementById("draft-text").value = s.draft ? s.draft.text : "";
 
   const guide = document.getElementById("guidance");
@@ -328,14 +372,24 @@ async function busy(button, label, work) {
   }
 }
 
+const runReview = button => busy(button, "Reviewing evidence...", () => call("/api/review", {}));
+const runDraft = button => busy(button, "Writing draft...", () => call("/api/draft", { limited: false }));
+const runLimitedDraft = button => busy(button, "Writing limited draft...", () => call("/api/draft", { limited: true }));
+const viewSample = async () => render(await call("/api/sample"));
+
 document.getElementById("load-btn").addEventListener("click", async () =>
   render(await call("/api/load", { case_id: document.getElementById("case-picker").value })));
-document.getElementById("review-btn").addEventListener("click", e =>
-  busy(e.target, "Reviewing evidence...", () => call("/api/review", {})));
-document.getElementById("draft-btn").addEventListener("click", e =>
-  busy(e.target, "Writing draft...", () => call("/api/draft", { limited: false })));
-document.getElementById("limited-btn").addEventListener("click", e =>
-  busy(e.target, "Writing limited draft...", () => call("/api/draft", { limited: true })));
+document.getElementById("sample-btn").addEventListener("click", viewSample);
+document.getElementById("error-sample-btn").addEventListener("click", viewSample);
+document.getElementById("review-btn").addEventListener("click", e => runReview(e.target));
+document.getElementById("draft-btn").addEventListener("click", e => runDraft(e.target));
+document.getElementById("limited-btn").addEventListener("click", e => runLimitedDraft(e.target));
+document.getElementById("retry-btn").addEventListener("click", e => {
+  // Retry review = the Run review action; Retry draft = whichever draft action is currently available.
+  if (retryAction === "review") runReview(e.target);
+  else if (retryAction === "draft") runDraft(e.target);
+  else if (retryAction === "limited") runLimitedDraft(e.target);
+});
 document.getElementById("copy-btn").addEventListener("click", () =>
   navigator.clipboard.writeText(document.getElementById("draft-text").value));
 
@@ -345,6 +399,7 @@ document.getElementById("copy-btn").addEventListener("click", () =>
     document.getElementById("case-picker").append(option);
     document.getElementById("case-picker").disabled = true;
     document.getElementById("load-btn").disabled = true;
+    document.getElementById("sample-btn").disabled = true;
     return;
   }
   const data = await call("/api/cases");
@@ -354,4 +409,4 @@ document.getElementById("copy-btn").addEventListener("click", () =>
 })();
 </script>
 </body>
-</html>
+  </html>
