@@ -11,6 +11,7 @@ from pathlib import Path
 
 import agent
 import case_model
+import samples
 from case_model import FIXTURES, load_fixture_case
 from llm import ask_gemini, check_gemini_setup
 from public_sources import retrieve_public_page
@@ -29,13 +30,14 @@ case = None  # the one case on screen
 
 
 # ---- What the page needs to draw itself ----
-def current_outcome():
-    return case.budgets.get(case.case_revision, {}).get("outcome") if hasattr(case, "budgets") else None
+def current_outcome(c=None):
+    c = case if c is None else c
+    return c.budgets.get(c.case_revision, {}).get("outcome") if hasattr(c, "budgets") else None
 
 
-def guidance_panel(outcome):
+def guidance_panel(c, outcome):
     """The retrieved public source (URL + time), or the honest unavailable state."""
-    pages = [d for d in case.documents if d["kind"] == "public_guidance"]
+    pages = [d for d in c.documents if d["kind"] == "public_guidance"]
     if pages:
         return [{"status": "live", "title": d["title"], "url": d["url"], "checked_at": d["checked_at"]} for d in pages]
     if outcome and outcome["reason"].startswith("public guidance unavailable"):
@@ -45,36 +47,45 @@ def guidance_panel(outcome):
 
 
 def state():
-    if case is None:
+    return state_for(case)
+
+def state_for(c):
+    """The state dict for any case object (the live case or the offline sample)."""
+    if c is None:
         return {"loaded": False}
-    outcome = current_outcome()
+    outcome = current_outcome(c)
     review = None
-    if case.review:
+    if c.review:
         review = {
-            "denial_reason": case.review.get("denial_reason"),
+            "denial_reason": c.review.get("denial_reason"),
             "findings": [{"id": f["id"], "statement": f["statement"], "status": f["status"],
                           "user_reported": f.get("user_reported", False),
                           "downgraded_from": f.get("downgraded_from"),
-                          "sources": agent.source_panel(case, f)} for f in case.review["findings"]],
-            "limitations": case.review.get("limitations", []),
+                          "sources": agent.source_panel(c, f)} for f in c.review["findings"]],
+            "limitations": c.review.get("limitations", []),
         }
     return {
         "loaded": True,
-        "case_id": case.case_id,
-        "revision": case.case_revision,
-        "state": case.state,
-        "message": case.message,
+        "case_id": c.case_id,
+        "revision": c.case_revision,
+        "state": c.state,
+        "message": c.message,
         "documents": [{k: d.get(k) for k in ("id", "kind", "title", "text")} | {"editable": d["kind"] in EDITABLE_KINDS}
-                      for d in case.documents],
+                      for d in c.documents],
         "outcome": outcome,
         "question": outcome["question"] if outcome and outcome["outcome"] == agent.WAITING_FOR_ANSWER else None,
         "review": review,
-        "can_generate_draft": case.can_generate_draft(),
-        "can_request_limited_draft": case.can_request_limited_draft(),
-        "can_copy": case.can_copy_draft(),
-        "draft": {"text": case.draft["draft_text"], "limited": case.draft.get("limited", False)} if case.draft else None,
-        "guidance": guidance_panel(outcome),
+        "can_generate_draft": c.can_generate_draft(),
+        "can_request_limited_draft": c.can_request_limited_draft(),
+        "can_copy": c.can_copy_draft(),
+        "draft": {"text": c.draft["draft_text"], "limited": c.draft.get("limited", False)} if c.draft else None,
+        "guidance": guidance_panel(c, outcome),
     }
+
+
+def sample():
+    """Offline sample: a separate case built with a scripted stand-in model. The live case is untouched."""
+    return state_for(samples.build_sample_case()) | {"sample": True}
 
 
 # ---- Actions the page can ask for ----
@@ -147,6 +158,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, list_cases())
         elif self.path == "/api/state":
             self.send_json(200, state())
+        elif self.path == "/api/sample":
+            try:
+                self.send_json(200, sample())
+            except Exception as error:  # never send raw details to the page
+                self.send_json(500, {"error": f"Server error ({type(error).__name__})."})
         else:
             self.send_json(404, {"error": "Not found."})
 

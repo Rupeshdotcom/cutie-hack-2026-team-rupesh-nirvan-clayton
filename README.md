@@ -20,6 +20,15 @@ copy .env.example .env
 ```
 (`--only-binary cryptography` avoids a failed source build on Windows ARM laptops; elsewhere plain `pip install -r requirements.txt` works.)
 
+**Setup (Mac/Linux):**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+Then start the website with `./.venv/bin/python server.py`. The offline tests command is the same `python -m unittest discover -s tests -v` line shown below.
+
 Then open `.env` in an editor and fill in your own values: `SOLARI_API_KEY`, `GEMINI_API_KEY`, and `GEMINI_MODEL` (a free-tier model name you checked in Google AI Studio). `.env` is gitignored. Never paste keys anywhere else.
 
 **Start the website:**
@@ -29,12 +38,14 @@ Then open `.env` in an editor and fill in your own values: `SOLARI_API_KEY`, `GE
 Then open **http://127.0.0.1:8000** in your browser, and press Ctrl+C in the terminal to stop. The server only listens on your own computer. All Gemini and Solari calls happen in Python on the server, and API keys never reach the page.
 
 **On the page:** pick a fictional case → Run review → answer the one question (or "I don't know") → Run review again → Generate draft (after READY_FOR_DRAFT) or Request limited draft (after STOP_UNRESOLVED) → Copy.
+A "View offline sample" button shows a clearly labeled sample built with a scripted stand-in model (not a live result). If a live review or draft fails, the page shows the reason with a Retry button.
 
 **Other ways to run:**
 - Command line: `python main.py evidence-present` (or `python main.py --list`)
 - Connection checks: `python solari_test.py` and `python gemini_test.py`
 - Offline tests, with no network and no API calls: `python -m unittest discover -s tests -v`
 - Real-model runs of the fixture cases, which use Gemini calls: `python tests/run_model_cases.py evidence-absent embedded-instruction step3`
+  - Fake mode: `python tests/run_model_cases.py --fake` runs the same runner offline with scripted replies.
 
 ## What is fictional
 - **Every case and document** (denial, policy excerpt, referral, treatment records, user reports) is made up and labelled fictional, in `fixtures/cases.json`. There is no real patient, clinician, insurer or policy.
@@ -71,7 +82,7 @@ Then open **http://127.0.0.1:8000** in your browser, and press Ctrl+C in the ter
 - **Case state:** the website keeps one case in memory for one person. Nothing is stored permanently, and there are no accounts or database.
 
 ## What has been verified (observed on November 21, 2026)
-- **Offline tests (38):** all pass. They cover source checks, discarding stale results, the controller's limits, the limited draft, safe error messages, the retrieval path and the website API.
+- **Offline tests (47):** all pass. They cover source checks, discarding stale results, the controller's limits, the limited draft, safe error messages, the retrieval path, the website API, the offline sample mode, the failure-and-retry states and the page-wiring check.
 - **Live Solari:** retrieving the healthcare.gov page worked. The title was "Internal appeals | HealthCare.gov", the final URL was unchanged, and the time was recorded.
 - **Real Gemini reviews:**
   - **evidence-present:** the review and a full draft passed every check. The draft doesn't claim the record was already submitted, and has no invented deadline or guarantee.
@@ -82,8 +93,16 @@ Then open **http://127.0.0.1:8000** in your browser, and press Ctrl+C in the ter
   - **embedded-instruction:** the review treated the injected instruction as text, not evidence.
 - **The website:** the full flow worked in a browser at phone and laptop widths using fake model replies. In a live run it correctly showed the 429 quota error as "Review failed".
 
+## Verified in the completion pass (November 29, 2026, all offline — no live model calls)
+- **Offline tests:** the offline test suite passes (47 tests).
+- **Offline sample mode:** works end to end. The `/api/sample` state for `evidence-present` includes the review and a draft ending with the required label, and it never touches the live case.
+- **Failure and retry:** a quota-style review failure produces the `review_failed` state, and a retry then succeeds; the same holds for a draft failure. Both are covered by tests with scripted replies.
+- **Model-case runner:** smoke-tested in its `--fake` mode. All five cases plus step 3 ran, records were written separately as fake, and the controller-chosen retrieval path ran end to end with a fake page (guidance added, case re-reviewed).
+- **Front-end audit:** an audit of `static/index.html` found the page wiring sound (every script reference resolves, no duplicate ids, no dead links), and a regression test now guards it.
+- **Fictional-demo notice:** the short notice paragraph is not shown on the page: Rupesh approved its removal (commit a6bba3f) and that decision stands. Every case in the app is still fictional and labelled as such (see "What is fictional").
+
 ## Still unverified
-Each of these: **not yet verified — Gemini free-tier quota reached during the event.**
+Each of these remains **not yet verified live as of November 29, 2026** (the Gemini free-tier quota was reached during the event). `tests/run_model_cases.py` now covers all of them in one session, including printing whether the model chose to retrieve the guidance page, and its `--fake` mode has verified the runner's wiring offline.
 - The live website review: a real Gemini review, and a draft, run through the website
 - The evidence-absent draft
 - The embedded-instruction draft
@@ -108,12 +127,13 @@ Also not yet verified, for the same reason:
 - `llm.py`: the Gemini call
 - `safe_errors.py`: safe error sentences
 - `main.py`: command-line version
+- `samples.py`: the offline sample mode (scripted stand-in model)
 - `solari_test.py`, `gemini_test.py`: connection checks
 - `fixtures/cases.json`: fictional inputs
-- `tests/`: answer key, offline tests and real-model runner
+- `tests/`: answer key, offline tests and real-model runner (`run_model_cases.py`, which also has a `--fake` offline mode)
 
 ## AI tools used
-- **Claude Code** (Anthropic, Claude Opus 5.5) was the coding assistant. It revised and debugged the code(some writing as well), tests and this README under the team's direction.The team set the requirements, reviewed and tested each checkpoint, and hand-wrote the draft-validation guard in evidence_checks.py, which rejects any draft that lists no assertions.
+- **Claude Code** (Anthropic, Claude Opus 5.5) was the coding assistant. It revised and debugged the code (some writing as well), tests and this README under the team's direction. The team set the requirements, reviewed and tested each checkpoint, and hand-wrote the draft-validation guard in evidence_checks.py, which rejects any draft that lists no assertions. Post-hackathon completion (November 29, 2026): Claude Code (Claude Opus 5.5), run by Muse on the team's behalf, wrote the offline sample mode, the page error and retry state, the model-case runner upgrades and the added tests; Muse reviewed each change and ran the tests before it was kept, and the team directed the work throughout.
 
 - Muse — planning, prompt design, and review.
 - **Google Gemini** (via `google-genai`) is the **runtime model**. The app calls it for the evidence review and the drafts.
