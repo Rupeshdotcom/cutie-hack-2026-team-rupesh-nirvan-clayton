@@ -5,6 +5,7 @@ python -m unittest discover -s tests -v
 """
 import json
 import os
+import re
 import sys
 import threading
 import unittest
@@ -16,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import llm  # noqa: E402
 import prompts  # noqa: E402
 import server  # noqa: E402
 from test_offline import FAKE_DRAFT, fake_review  # noqa: E402
@@ -68,6 +70,18 @@ class Website(unittest.TestCase):
         cases = json.loads(self.get("/api/cases"))["cases"]
         self.assertEqual(len(cases), 5)
         self.assertTrue(all(c["title"].startswith("FICTIONAL") for c in cases))
+
+    def test_page_has_el_helper(self):
+        page = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text()
+        self.assertIn("function el(", page)
+
+    def test_page_js_references_match_page_ids(self):
+        page = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text()
+        referenced = set(re.findall(r'getElementById\("([^"]+)"\)', page))
+        ids = re.findall(r'(?<![\w-])id="([^"]+)"', page)
+        self.assertTrue(referenced)
+        self.assertEqual(sorted(referenced - set(ids)), [])
+        self.assertEqual(sorted({i for i in ids if ids.count(i) > 1}), [])
 
     # ---- 2. Edits clear old results ----
     def test_edit_clears_review_and_draft(self):
@@ -166,6 +180,99 @@ class Website(unittest.TestCase):
             self.assertNotIn("API_KEY", text)
             for value in secrets:
                 self.assertNotIn(value, text)
+
+    # ---- Offline sample mode (scripted stand-in model, no API calls) ----
+    def test_sample_returns_review_and_draft(self):
+        server.ASK = lambda *a, **k: self.fail("the sample must not call the live model")
+        server.RETRIEVE = lambda url: self.fail("the sample must not retrieve pages")
+        with urllib.request.urlopen(self.base + "/api/sample") as res:
+            self.assertEqual(res.status, 200)
+            s = json.loads(res.read())
+        self.assertIs(s["sample"], True)
+        self.assertTrue(s["loaded"])
+        self.assertEqual(s["case_id"], "evidence-present")
+        self.assertTrue(s["review"]["findings"])
+        self.assertIsNotNone(s["draft"])
+        self.assertTrue(s["draft"]["text"])
+
+    def test_sample_does_not_disturb_live_state(self):
+        server.case = None
+        self.get("/api/sample")
+        self.assertIsNone(server.case)
+        live = json.loads(self.get("/api/state"))
+        self.assertEqual(live, {"loaded": False})
+        self.assertNotIn("sample", live)
+
+    def test_page_has_sample_button_and_banner(self):
+        page = self.get("/")
+        self.assertIn("View offline sample", page)
+        self.assertIn("Sample mode", page)
+
+    # ---- Failure states and retry ----
+    def fail_ask(self):
+        """Make the model call raise a quota error; restore the scripted ASK when the test ends."""
+        scripted = server.ASK
+        self.addCleanup(setattr, server, "ASK", scripted)
+
+        def quota_error(*a, **k):
+            raise llm.LLMError("Gemini rate limit or free-tier quota reached (HTTP 429)")
+        server.ASK = quota_error
+        return scripted
+
+    def test_review_failure_then_retry_succeeds(self):
+        self.load()
+        scripted = self.fail_ask()
+        try:
+            status, s = self.post("/api/review", {})
+        finally:
+            server.ASK = scripted
+        self.assertEqual(status, 200)
+        self.assertEqual(s["state"], "review_failed")
+        self.assertTrue(s["message"].startswith("Review failed:"))
+        self.assertIn("HTTP 429", s["message"])
+        self.assertIsNone(s["review"])
+
+        self.replies = [fake_review(action="READY_FOR_DRAFT", related=())]
+        status, s = self.post("/api/review", {})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(s["state"], "review_failed")
+        self.assertEqual(s["outcome"]["outcome"], "ready_for_draft")
+        self.assertTrue(s["review"]["findings"])
+        self.assertTrue(s["can_generate_draft"])
+
+    def test_draft_failure_then_retry_succeeds(self):
+        self.load()
+        self.replies = [fake_review(action="READY_FOR_DRAFT", related=())]
+        s = self.post("/api/review", {})[1]
+        self.assertTrue(s["can_generate_draft"])
+
+        scripted = self.fail_ask()
+        try:
+            status, s = self.post("/api/draft", {"limited": False})
+        finally:
+            server.ASK = scripted
+        self.assertEqual(status, 200)
+        self.assertEqual(s["state"], "draft_failed")
+        self.assertTrue(s["message"].startswith("Draft failed:"))
+        self.assertIsNone(s["draft"])
+        self.assertTrue(s["can_generate_draft"])  # the page's "Retry draft" re-runs this action
+
+        self.replies = [FAKE_DRAFT]
+        status, s = self.post("/api/draft", {"limited": False})
+        self.assertEqual(status, 200)
+        self.assertEqual(s["state"], "draft_ready")
+        self.assertTrue(s["draft"]["text"])
+        self.assertTrue(s["can_copy"])
+
+    def test_page_has_error_box_with_retry_and_sample(self):
+        page = self.get("/")
+        self.assertIn('id="error-box"', page)
+        self.assertIn("Retry review", page)
+        self.assertIn("Retry draft", page)
+        self.assertIn('s.state === "review_failed"', page)
+        self.assertIn('s.state === "draft_failed"', page)
+        self.assertIn("can_request_limited_draft", page)
+        self.assertIn("View offline sample instead", page)
 
 
 if __name__ == "__main__":
